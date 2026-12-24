@@ -1,0 +1,107 @@
+name: Build unchanged
+description: >-
+  Fails when a pull request changes the build output. Compares fingerprints
+  (a hash of every file) with the one saved by the base branch, and only
+  rebuilds the base when they differ or none was saved.
+
+# It is an action and not a reusable workflow because it runs inside a job that
+# already built the site: a separate job is billed as at least a full minute.
+
+inputs:
+  mode:
+    description: >-
+      "save" stores the fingerprint of the checked out commit, "compare" checks
+      a pull request against the first parent of its merge commit
+    required: true
+  build-command:
+    description: Command that installs dependencies and builds from a clean checkout
+    default: rm -rf .astro && npm ci && npm run build
+  output-dir:
+    description: Directory with the build output, relative to the workspace
+    default: dist
+
+runs:
+  using: composite
+  steps:
+    - name: Fingerprint the build
+      id: fingerprint
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        case "$MODE" in
+          save) commit=$(git rev-parse HEAD) ;;
+          # Read the parent from the commit object, it is there in shallow clones too.
+          compare) commit=$(git cat-file -p HEAD | sed -n 's/^parent //p' | head -n 1) ;;
+          *) echo "::error::Unknown mode '$MODE', use save or compare"; exit 1 ;;
+        esac
+        [ -n "$commit" ] || { echo "::error::Could not find the commit to compare with"; exit 1; }
+        [ -n "$(ls -A "$OUTPUT_DIR")" ] || { echo "::error::$OUTPUT_DIR is empty, build before using this action"; exit 1; }
+        fingerprint() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); }
+        mkdir -p .build-fingerprint
+        if [ "$MODE" = save ]; then
+          fingerprint "$OUTPUT_DIR" > .build-fingerprint/base.txt
+        else
+          fingerprint "$OUTPUT_DIR" > "$RUNNER_TEMP/fingerprint-pr.txt"
+        fi
+        echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+    - name: Save the fingerprint
+      if: inputs.mode == 'save'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: .build-fingerprint
+        key: build-fingerprint-${{ steps.fingerprint.outputs.commit }}
+
+    - name: Get the base fingerprint
+      if: inputs.mode == 'compare'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: .build-fingerprint
+        key: build-fingerprint-${{ steps.fingerprint.outputs.commit }}
+
+    - name: Compare
+      if: inputs.mode == 'compare'
+      shell: bash
+      env:
+        BASE: ${{ steps.fingerprint.outputs.commit }}
+        BUILD_COMMAND: ${{ inputs.build-command }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        if [ ! -f .build-fingerprint/base.txt ]; then
+          echo "No fingerprint saved for $BASE."
+        elif cmp -s .build-fingerprint/base.txt "$RUNNER_TEMP/fingerprint-pr.txt"; then
+          echo "Build output is identical to $BASE (saved fingerprint)." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 0
+        else
+          echo "Differs from the fingerprint saved for $BASE:"
+          diff .build-fingerprint/base.txt "$RUNNER_TEMP/fingerprint-pr.txt" | grep '^[<>]' | head -n 40 || true
+        fi
+
+        # The saved build can differ for reasons unrelated to the PR, such as
+        # content that depends on the date. Build the base here and now, in the
+        # same directory because tools can put hashes of absolute paths in file
+        # names, to compare only what the PR changes.
+        echo "::group::Rebuild $BASE"
+        head=$(git rev-parse HEAD)
+        mv "$OUTPUT_DIR" "$RUNNER_TEMP/build-after"
+        git fetch --quiet --depth=1 origin "$BASE"
+        git checkout --quiet --force "$BASE"
+        bash -eo pipefail -c "$BUILD_COMMAND"
+        mv "$OUTPUT_DIR" "$RUNNER_TEMP/build-before"
+        git checkout --quiet --force "$head"
+        cp -r "$RUNNER_TEMP/build-after" "$OUTPUT_DIR"
+        echo "::endgroup::"
+
+        cd "$RUNNER_TEMP"
+        if git diff --no-index --stat=120 build-before build-after > stat.txt; then
+          echo "Build output is identical to $BASE (rebuilt)." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        { echo "### This pull request changes the build output"; echo '```'; tail -n 60 stat.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        cat stat.txt
+        # HTML lines are very long, so print only the changed words.
+        git diff --no-index --word-diff=porcelain -U0 build-before build-after | grep '^[-+]' | cut -c1-500 | head -n 500 || true
+        echo "::error title=Build output changed::This pull request changes the build output. Check the diff in this log and merge by hand if it is fine."
+        exit 1

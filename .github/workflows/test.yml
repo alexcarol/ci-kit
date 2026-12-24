@@ -1,0 +1,105 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+# The jobs compare the checked out commit with its first parent. The "build" is
+# a plain command, so that it works on any commit, and the action comes from a
+# second checkout, so that it is still there when the parent is checked out.
+env:
+  BUILD: mkdir -p dist/sub && echo page > dist/index.html && echo asset > dist/sub/a.txt
+
+jobs:
+  nothing-saved:
+    name: Nothing saved, rebuilds and passes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+      - &checkout-action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: .ci-kit
+      - &build
+        run: eval "$BUILD"
+      - uses: ./.ci-kit/build-unchanged
+        with:
+          mode: compare
+          build-command: ${{ env.BUILD }} && touch "$RUNNER_TEMP/rebuilt"
+      - run: test -f "$RUNNER_TEMP/rebuilt"
+
+  save:
+    name: Save
+    needs: nothing-saved
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *checkout-action
+      - run: git checkout --quiet HEAD^
+      - *build
+      - uses: ./.ci-kit/build-unchanged
+        with:
+          mode: save
+
+  unchanged:
+    name: Unchanged, passes without a rebuild
+    needs: save
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *checkout-action
+      - *build
+      - uses: ./.ci-kit/build-unchanged
+        with:
+          mode: compare
+          build-command: echo "should not rebuild" && exit 1
+
+  outdated:
+    name: Saved build is outdated, rebuilds and passes
+    needs: save
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *checkout-action
+      - *build
+      - run: echo "new date" > dist/index.html
+      - uses: ./.ci-kit/build-unchanged
+        with:
+          mode: compare
+          build-command: ${{ env.BUILD }} && echo "new date" > dist/index.html
+
+  changed:
+    name: Changed, fails
+    needs: save
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *checkout-action
+      - *build
+      - run: echo changed > dist/index.html
+      - uses: ./.ci-kit/build-unchanged
+        id: compare
+        continue-on-error: true
+        with:
+          mode: compare
+          build-command: ${{ env.BUILD }}
+      - run: test "$OUTCOME" = failure && grep -q index.html "$RUNNER_TEMP/stat.txt"
+        env:
+          OUTCOME: ${{ steps.compare.outcome }}
