@@ -11,3 +11,7 @@ Pin actions to a commit and let Renovate update it:
 ```yaml
 uses: alexcarol/ci-kit/build-unchanged@<commit sha> # main
 ```
+
+## License
+
+[MIT](./LICENSE)
